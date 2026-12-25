@@ -19,6 +19,8 @@ def bank(request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(429, json={"errorDescription": "Too many requests"})
     if request.url.path.startswith("/personal/statement/"):
         return httpx2.Response(200, json=[{"id": "tx1", "amount": -100}])
+    if b"no-answer" in request.content:
+        raise httpx2.ReadTimeout("", request=request)
     return httpx2.Response(200, json={"paymentId": "p1"})
 
 
@@ -44,6 +46,9 @@ async def run() -> None:
         assert json.loads(seen[-1].content) == {
             "externalId": "e1", "receiver": receiver, "amount": 100, "purpose": "test",
         }
+
+        unanswered = await call("create_payment", **{**payment, "external_id": "no-answer"})
+        assert unanswered.is_error and "same external_id: no-answer" in unanswered.content[0].text
 
         limited = await call("get_client_info")
         assert limited.is_error and "429" in limited.content[0].text

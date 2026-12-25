@@ -132,7 +132,15 @@ async def create_payment(
     body = {"externalId": external_id, "receiver": receiver, "amount": amount, "purpose": purpose}
     if callback_url:
         body["callbackUrl"] = callback_url
-    return (await request("POST", "/personal/payment/create", body)).json()
+    try:
+        response = await request("POST", "/personal/payment/create", body)
+    except httpx2.TransportError as error:
+        # FastMCP's own timeout message says "please retry", which could create a second payment.
+        raise ToolError(
+            "No answer from monobank, so the payment may already exist. Ask the user to check the "
+            f"monobank app before retrying, and retry only with the same external_id: {external_id}"
+        ) from error
+    return response.json()
 
 
 @mcp.tool(annotations=READ)

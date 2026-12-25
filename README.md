@@ -47,7 +47,14 @@ Payment tools return 403 until you enable payments for the token at https://api.
 
 Anyone with `MCP_TOKEN` can read your account data, so keep it secret. To replace it, change `.env` and run
 `docker compose up -d` again. The server speaks plain HTTP and Compose publishes it on localhost only; put it behind
-HTTPS before exposing it. Keep your MCP client's confirmation prompt on for `set_webhook` (it can send
+an HTTPS proxy before exposing it. The server rejects unknown host names with a 421 error, so also add the proxy's
+public host name under `environment` in `docker-compose.yml`:
+
+```yaml
+FASTMCP_HTTP_ALLOWED_HOSTS: '["mcp.example.com"]'
+```
+
+Keep your MCP client's confirmation prompt on for `set_webhook` (it can send
 all new transactions to another address) and `create_payment`.
 
 ## Test
