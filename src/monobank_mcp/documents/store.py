@@ -45,13 +45,11 @@ async def update(name: DocumentName) -> None:
     """Ask the bank which version is in force, and download it only if it is not the one on disk."""
     async with locks[name]:  # parallel calls must not download the same file twice
         version = await current_version(name)
-        if await asyncio.to_thread(database.stored_file_name, name) == version.file_name:
+        if await database.stored_file_name(name) == version.file_name:
             return
         response = await fetch(f"/pdf/{version.file_name}")
         pages, passages = await pdf.extract(response.content)
-        await asyncio.to_thread(
-            database.save, name, version.file_name, version.in_force_from, str(response.url), pages, passages
-        )
+        await database.save(name, version.file_name, version.in_force_from, str(response.url), pages, passages)
 
 
 async def update_all(required: Collection[DocumentName]) -> None:

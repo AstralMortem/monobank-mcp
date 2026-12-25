@@ -1,4 +1,3 @@
-import asyncio
 from typing import Annotated, get_args
 
 from fastmcp import FastMCP
@@ -35,7 +34,7 @@ async def search_documents(
     """
     names = [document] if document else get_args(DocumentName)
     await store.update_all(names)
-    return await asyncio.to_thread(database.search, names, query)
+    return await database.search(names, query)
 
 
 @router.tool(annotations=READ)
@@ -46,7 +45,7 @@ async def read_document(
 ) -> DocumentPages:
     """Read whole pages of an official document, when a passage from search_documents is cut off or needs context."""
     await store.update(document)
-    found = await asyncio.to_thread(database.read, document, first_page, page_count)
+    found = await database.read(document, first_page, page_count)
     if not found.pages:
         raise ToolError(f"{document} has only {found.total_pages} pages")
     return found

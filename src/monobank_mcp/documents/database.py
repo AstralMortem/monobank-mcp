@@ -1,9 +1,10 @@
 """Documents and their search index in one SQLite file."""
 
 import re
-import sqlite3
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Iterable
+from contextlib import asynccontextmanager
+
+import aiosqlite
 
 from monobank_mcp.config import DATA_DIR
 from monobank_mcp.models import DocumentName, DocumentPages, FoundPassage, Passage, SearchResult, Source
@@ -26,16 +27,17 @@ CREATE VIRTUAL TABLE IF NOT EXISTS passages USING fts5(
 SAME_LETTERS = str.maketrans({"’": "'", "ʼ": "'", "`": "'", "i": "і"})
 
 
-@contextmanager
-def connect() -> Iterator[sqlite3.Connection]:
+@asynccontextmanager
+async def connect() -> AsyncIterator[aiosqlite.Connection]:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(FILE)
-    try:
-        connection.executescript(SCHEMA)
-        with connection:  # one transaction: a crash cannot leave half a document
-            yield connection
-    finally:
-        connection.close()
+    async with aiosqlite.connect(FILE) as db:
+        await db.executescript(SCHEMA)
+        yield db
+
+
+async def fetch_one(db: aiosqlite.Connection, query: str, name: DocumentName) -> aiosqlite.Row | None:
+    async with db.execute(query, (name,)) as cursor:
+        return await cursor.fetchone()
 
 
 def words(text: str) -> str:
@@ -43,49 +45,51 @@ def words(text: str) -> str:
     return f" {' '.join(re.findall(r"[\w']+", text.lower().translate(SAME_LETTERS)))} "
 
 
-def stored_file_name(name: DocumentName) -> str | None:
-    with connect() as db:
-        row = db.execute("SELECT file_name FROM documents WHERE name = ?", (name,)).fetchone()
+async def stored_file_name(name: DocumentName) -> str | None:
+    async with connect() as db:
+        row = await fetch_one(db, "SELECT file_name FROM documents WHERE name = ?", name)
     return row and row[0]
 
 
-def save(
+async def save(
     name: DocumentName, file_name: str, in_force_from: str, url: str, pages: list[str], passages: list[Passage]
 ) -> None:
     """Replace the stored version of a document."""
-    with connect() as db:
+    async with connect() as db:
         for table in ("documents", "pages", "passages"):
-            db.execute(f"DELETE FROM {table} WHERE name = ?", (name,))
-        db.execute("INSERT INTO documents VALUES (?, ?, ?, ?)", (name, file_name, in_force_from, url))
-        db.executemany("INSERT INTO pages VALUES (?, ?, ?)", [(name, i, page) for i, page in enumerate(pages, 1)])
-        db.executemany(
+            await db.execute(f"DELETE FROM {table} WHERE name = ?", (name,))
+        await db.execute("INSERT INTO documents VALUES (?, ?, ?, ?)", (name, file_name, in_force_from, url))
+        await db.executemany("INSERT INTO pages VALUES (?, ?, ?)", ((name, i, page) for i, page in enumerate(pages, 1)))
+        # A generator, so that aiosqlite prepares the words in its own thread and not in the event loop.
+        await db.executemany(
             "INSERT INTO passages VALUES (?, ?, ?, ?, ?, ?)",
-            [(name, p.page, p.section, p.text, words(p.section), words(p.text)) for p in passages],
+            ((name, p.page, p.section, p.text, words(p.section), words(p.text)) for p in passages),
         )
+        await db.commit()  # everything at once: a crash before this keeps the old version
 
 
-def source(db: sqlite3.Connection, name: DocumentName) -> Source:
-    in_force_from, url = db.execute("SELECT in_force_from, url FROM documents WHERE name = ?", (name,)).fetchone()
-    (total_pages,) = db.execute("SELECT count(*) FROM pages WHERE name = ?", (name,)).fetchone()
+async def source(db: aiosqlite.Connection, name: DocumentName) -> Source:
+    in_force_from, url = await fetch_one(db, "SELECT in_force_from, url FROM documents WHERE name = ?", name)
+    (total_pages,) = await fetch_one(db, "SELECT count(*) FROM pages WHERE name = ?", name)
     return Source(in_force_from=in_force_from, url=url, total_pages=total_pages)
 
 
-def read(name: DocumentName, first_page: int, page_count: int) -> DocumentPages:
-    with connect() as db:
-        rows = db.execute(
+async def read(name: DocumentName, first_page: int, page_count: int) -> DocumentPages:
+    async with connect() as db:
+        rows = await db.execute_fetchall(
             "SELECT number, text FROM pages WHERE name = ? AND number >= ? ORDER BY number LIMIT ?",
             (name, first_page, page_count),
         )
-        return DocumentPages(**source(db, name).model_dump(), pages=dict(rows.fetchall()))
+        return DocumentPages(**(await source(db, name)).model_dump(), pages=dict(rows))
 
 
-def search(names: Iterable[DocumentName], query: str, limit: int = 5) -> SearchResult:
+async def search(names: Iterable[DocumentName], query: str, limit: int = 5) -> SearchResult:
     names = list(names)
     pieces = {f" {word} "[i : i + 3] for word in words(query).split() for i in range(len(word))}
     if not pieces:
         return SearchResult(sources={}, passages=[])
-    with connect() as db:
-        rows = db.execute(
+    async with connect() as db:
+        rows = await db.execute_fetchall(
             f"""SELECT name, page, section, text FROM passages
             WHERE passages MATCH ? AND name IN ({", ".join("?" * len(names))})
             ORDER BY rank LIMIT ?""",
@@ -96,5 +100,5 @@ def search(names: Iterable[DocumentName], query: str, limit: int = 5) -> SearchR
         for name, page, section, text in rows:
             found.setdefault(section + text, FoundPassage(document=name, page=page, section=section, text=text))
         passages = list(found.values())[:limit]
-        sources = {name: source(db, name) for name in dict.fromkeys(passage.document for passage in passages)}
+        sources = {name: await source(db, name) for name in dict.fromkeys(passage.document for passage in passages)}
     return SearchResult(sources=sources, passages=passages)
