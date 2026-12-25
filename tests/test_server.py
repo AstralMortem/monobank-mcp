@@ -1,19 +1,24 @@
 import asyncio
 import json
 import os
+import tempfile
 
 os.environ["MONOBANK_TOKEN"] = "test-token"
 os.environ["MCP_TOKEN"] = "mcp-secret"
+data_dir = tempfile.TemporaryDirectory()
+os.environ["DATA_DIR"] = data_dir.name
 
 import httpx2
 from fastmcp import Client
 
-import monobank_mcp
+from monobank_mcp import bank
+from monobank_mcp.documents import pdf, store
+from monobank_mcp.server import mcp as mcp_server
 
 seen: list[httpx2.Request] = []
 
 
-def bank(request: httpx2.Request) -> httpx2.Response:
+def bank_api(request: httpx2.Request) -> httpx2.Response:
     seen.append(request)
     if request.url.path == "/personal/client-info":
         return httpx2.Response(429, json={"errorDescription": "Too many requests"})
@@ -25,12 +30,12 @@ def bank(request: httpx2.Request) -> httpx2.Response:
 
 
 async def run() -> None:
-    monobank_mcp.client = httpx2.AsyncClient(
+    bank.client = httpx2.AsyncClient(
         base_url="https://api.monobank.ua",
-        headers=monobank_mcp.client.headers,
-        transport=httpx2.MockTransport(bank),
+        headers=bank.client.headers,
+        transport=httpx2.MockTransport(bank_api),
     )
-    async with Client(monobank_mcp.mcp) as mcp:
+    async with Client(mcp_server) as mcp:
 
         async def call(tool: str, **args):
             return await mcp.call_tool(tool, args, raise_on_error=False)
@@ -61,8 +66,88 @@ async def run() -> None:
         assert len(seen) == sent, "invalid input must not reach the bank"
 
 
+LAYOUT = """\
+                    Біла картка
+Зняття готівки за карткою           2% від суми зняття
+\f                    Дитяча картка
+Зняття готівки за карткою           Безкоштовно
+Санкції за порушення зобов’язань    50 грн
+                                    100 грн
+\f                    Депозит
+Строк розміщення                    12 місяців
+\f                    Розстрочка
+Кількість платежів                  до 24
+\f                    Благодійність
+Внесок на збір                      Без обмежень
+"""
+# As in the real tariffs, one title is bold and the other is only larger.
+XML = """\
+<page number="1"><fontspec id="0" size="22"/><fontspec id="1" size="16"/>
+<text top="1" font="0"><b>Біла картка</b></text><text top="2" font="1">Зняття готівки за карткою</text></page>
+<page number="2"><text top="1" font="0">Дитяча картка</text>
+<text top="2" font="1">Зняття готівки за карткою</text></page>
+<page number="3"><text top="1" font="0">Депозит</text><text top="2" font="1">Строк розміщення</text></page>
+<page number="4"><text top="1" font="0">Розстрочка</text><text top="2" font="1">Кількість платежів</text></page>
+<page number="5"><text top="1" font="0">Благодійність</text><text top="2" font="1">Внесок на збір</text></page>
+"""
+
+
+async def run_documents() -> None:
+    requests: list[str] = []
+    versions = [
+        {"fileName": "future.pdf", "dtFrom": "2999-01-01"},
+        {"fileName": "current.pdf", "dtFrom": "2026-01-01", "dtTo": "2998-12-31"},
+        {"fileName": "old.pdf", "dtFrom": "2020-01-01", "dtTo": "2025-12-31"},
+    ]
+
+    def website(request: httpx2.Request) -> httpx2.Response:
+        assert "X-Token" not in request.headers
+        requests.append(request.url.path)
+        if request.url.path == "/api/info/versioning-docs/rates":
+            return httpx2.Response(200, json={"result": versions})
+        if request.url.path in ("/pdf/current.pdf", "/pdf/newer.pdf"):
+            return httpx2.Response(200, content=b"pdf")
+        return httpx2.Response(404)
+
+    async def extract(content: bytes):
+        return pdf.parse(LAYOUT, XML)
+
+    store.site = httpx2.AsyncClient(base_url="https://monobank.ua", transport=httpx2.MockTransport(website))
+    pdf.extract = extract
+    async with Client(mcp_server) as mcp:
+
+        async def call(tool: str, **args):
+            return await mcp.call_tool(tool, args, raise_on_error=False)
+
+        async def top(query: str) -> dict:
+            result = await call("search_documents", document="rates", query=query)
+            return result.structured_content["passages"][0]
+
+        results = await asyncio.gather(*[call("read_document", document="rates") for _ in range(3)])
+        assert not any(result.is_error for result in results)
+        assert requests.count("/pdf/current.pdf") == 1, "parallel calls must share one download"
+
+        # The same row exists for both cards: the section decides which fee is right.
+        assert (await top("зняти готівку з дитячої картки"))["section"] == "Дитяча картка"
+        assert (await top("зняти готівку з білої картки"))["section"] == "Біла картка"
+        passage = await top("порушення зобов'язання")
+        assert passage["page"] == 2 and passage["text"].endswith("| 50 грн\n| 100 грн")
+        assert requests.count("/pdf/current.pdf") == 1, "an unchanged version must not be downloaded again"
+
+        versions.insert(1, {"fileName": "newer.pdf", "dtFrom": "2026-02-01"})
+        read = (await call("read_document", document="rates", first_page=2, page_count=5)).structured_content
+        assert read["in_force_from"] == "2026-02-01" and read["url"].endswith("/pdf/newer.pdf")
+        assert list(read["pages"]) == ["2", "3", "4", "5"]
+        assert "/pdf/future.pdf" not in requests
+
+        assert not (await call("search_documents", document="rates", query="???")).structured_content["passages"]
+        assert (await call("read_document", document="rates", first_page=6)).is_error
+        for tool, args in [("read_document", {}), ("search_documents", {"query": "депозит"})]:
+            assert (await call(tool, document="terms", **args)).is_error, "terms is not available here"
+
+
 async def run_auth() -> None:
-    app = monobank_mcp.mcp.http_app(stateless_http=True)
+    app = mcp_server.http_app(stateless_http=True)
     initialize = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -95,11 +180,16 @@ def test_server() -> None:
     asyncio.run(run())
 
 
+def test_documents() -> None:
+    asyncio.run(run_documents())
+
+
 def test_auth() -> None:
     asyncio.run(run_auth())
 
 
 if __name__ == "__main__":
     test_server()
+    test_documents()
     test_auth()
     print("ok")
