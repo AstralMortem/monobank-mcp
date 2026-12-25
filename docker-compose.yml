@@ -4,6 +4,7 @@ services:
     environment:
       MONOBANK_TOKEN: ${MONOBANK_TOKEN:?set it in the environment or in .env}
       MCP_TOKEN: ${MCP_TOKEN:?generate one with openssl rand -hex 32 and set it in the environment or in .env}
+      FASTMCP_HTTP_ALLOWED_HOSTS: ${ALLOWED_HOSTS:-[]}
     ports:
       # Plain HTTP would expose the bearer token on a network, so keep it on localhost.
       - "127.0.0.1:8000:8000"

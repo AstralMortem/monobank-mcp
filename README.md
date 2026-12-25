@@ -5,15 +5,15 @@ MCP server for the [monobank personal API](https://api.monobank.ua/docs/index.ht
 ## Run
 
 1. Get a personal token at https://api.monobank.ua/.
-2. Clone this repo and, inside it, create `.env` (ignored by git) with that token and a random bearer token that MCP
-   clients will use to access this server:
+2. Clone this repo and create `.env` (ignored by git):
 
    ```sh
-   echo "MONOBANK_TOKEN=your-token" > .env
-   echo "MCP_TOKEN=$(openssl rand -hex 32)" >> .env
+   git clone https://github.com/AstralMortem/monobank-mcp.git
+   cd monobank-mcp
+   cp .env.example .env
    ```
 
-   Exported variables work too.
+   Fill in the values listed under [Configuration](#configuration).
 3. Start the server:
 
    ```sh
@@ -27,6 +27,16 @@ The MCP endpoint is `http://localhost:8000/mcp` (streamable HTTP). Clients must 
 claude mcp add --transport http monobank http://localhost:8000/mcp \
   --header "Authorization: Bearer <MCP_TOKEN>"
 ```
+
+## Configuration
+
+Set these in `.env` or export them. After a change, run `docker compose up -d` again.
+
+| Variable | Required | Value |
+|---|---|---|
+| `MONOBANK_TOKEN` | yes | Personal token from https://api.monobank.ua/ |
+| `MCP_TOKEN` | yes | Bearer token that MCP clients must send. Generate it with `openssl rand -hex 32` |
+| `ALLOWED_HOSTS` | no | Extra host names clients may use, as a JSON list: `["mcp.example.com"]`. `localhost` always works |
 
 ## Tools
 
@@ -45,17 +55,12 @@ Payment tools return 403 until you enable payments for the token at https://api.
 
 ## Security
 
-Anyone with `MCP_TOKEN` can read your account data, so keep it secret. To replace it, change `.env` and run
-`docker compose up -d` again. The server speaks plain HTTP and Compose publishes it on localhost only; put it behind
-an HTTPS proxy before exposing it. The server rejects unknown host names with a 421 error, so also add the proxy's
-public host name under `environment` in `docker-compose.yml`:
-
-```yaml
-FASTMCP_HTTP_ALLOWED_HOSTS: '["mcp.example.com"]'
-```
-
-Keep your MCP client's confirmation prompt on for `set_webhook` (it can send
-all new transactions to another address) and `create_payment`.
+- Anyone with `MCP_TOKEN` can read your account data and create payment requests, so keep it secret.
+- The server speaks plain HTTP and Compose publishes it on localhost only. To expose it, put an HTTPS proxy in front and
+  add the proxy's public host name to `ALLOWED_HOSTS`; unknown host names get a 421 error. Do not use `["*"]`, which
+  turns that check off.
+- Keep your MCP client's confirmation prompt on for `set_webhook` (it can send all new transactions to another address)
+  and `create_payment`.
 
 ## Test
 
