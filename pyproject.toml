@@ -1,0 +1,20 @@
+[project]
+name = "monobank-mcp"
+version = "0.1.0"
+description = "MCP server for the monobank personal API"
+readme = "README.md"
+authors = [
+    { name = "Vladyslav Chaliuk", email = "52889072+AstralMortem@users.noreply.github.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "fastmcp>=4.2.11",
+    "httpx2>=2.18.2",
+]
+
+[project.scripts]
+monobank-mcp = "monobank_mcp:main"
+
+[build-system]
+requires = ["uv_build>=0.13.12,<0.14.0"]
+build-backend = "uv_build"
