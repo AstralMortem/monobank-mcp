@@ -1,13 +1,19 @@
 """Documents and their search index in one SQLite file."""
 
+import logging
 import re
+from collections import defaultdict
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 
 import aiosqlite
+import numpy as np
 
 from monobank_mcp.config import DATA_DIR
+from monobank_mcp.documents import embeddings
 from monobank_mcp.models import DocumentName, DocumentPages, FoundPassage, Passage, SearchResult, Source
+
+logger = logging.getLogger(__name__)
 
 # Raise the number when pdf.py or the tables change, so documents are read again.
 FILE = DATA_DIR / "documents-v1.db"
@@ -21,7 +27,13 @@ CREATE VIRTUAL TABLE IF NOT EXISTS passages USING fts5(
     name UNINDEXED, page UNINDEXED, section UNINDEXED, text UNINDEXED,
     section_words, text_words, tokenize = 'trigram'
 );
+-- Keyed by text, so a new version of a document only needs vectors for the passages that changed.
+CREATE TABLE IF NOT EXISTS vectors (text TEXT PRIMARY KEY, vector BLOB NOT NULL);
 """
+# What a vector is made from: the same fee differs between cards, so the section matters.
+VECTOR_TEXT = "section || char(10) || text"
+VECTOR_BATCH = 4
+CANDIDATES = 50
 
 # The PDFs mix apostrophe characters and sometimes use a Latin "i" inside Ukrainian words.
 SAME_LETTERS = str.maketrans({"’": "'", "ʼ": "'", "`": "'", "i": "і"})
@@ -83,22 +95,82 @@ async def read(name: DocumentName, first_page: int, page_count: int) -> Document
         return DocumentPages(**(await source(db, name)).model_dump(), pages=dict(rows))
 
 
+async def add_missing_vectors() -> None:
+    """Compute vectors for new passages. Every batch is saved, so an interrupted run continues where it stopped."""
+    async with connect() as db:
+        await db.execute(f"DELETE FROM vectors WHERE text NOT IN (SELECT {VECTOR_TEXT} FROM passages)")
+        await db.commit()
+        rows = await db.execute_fetchall(
+            f"SELECT DISTINCT {VECTOR_TEXT} FROM passages WHERE {VECTOR_TEXT} NOT IN (SELECT text FROM vectors)"
+        )
+        texts = [text for (text,) in rows]
+        for start in range(0, len(texts), VECTOR_BATCH):
+            batch = texts[start : start + VECTOR_BATCH]
+            vectors = await embeddings.embed(batch)
+            await db.executemany(
+                "INSERT OR REPLACE INTO vectors VALUES (?, ?)",
+                [(text, vector.tobytes()) for text, vector in zip(batch, vectors)],
+            )
+            await db.commit()
+
+
+async def search_words(db: aiosqlite.Connection, names: list[DocumentName], query: str) -> list[FoundPassage]:
+    pieces = {f" {word} "[i : i + 3] for word in words(query).split() for i in range(len(word))}
+    rows = await db.execute_fetchall(
+        f"""SELECT name, page, section, text FROM passages
+        WHERE passages MATCH ? AND name IN ({", ".join("?" * len(names))})
+        ORDER BY rank LIMIT ?""",
+        (" OR ".join(f'"{piece}"' for piece in pieces), *names, CANDIDATES),
+    )
+    return [FoundPassage(document=name, page=page, section=section, text=text) for name, page, section, text in rows]
+
+
+async def search_meaning(db: aiosqlite.Connection, names: list[DocumentName], query: str) -> list[FoundPassage]:
+    rows = list(
+        await db.execute_fetchall(
+            f"""SELECT name, page, section, passages.text, vector
+            FROM passages JOIN vectors ON vectors.text = section || char(10) || passages.text
+            WHERE name IN ({", ".join("?" * len(names))})""",
+            names,
+        )
+    )
+    if not rows:  # not indexed yet: do not wait for the model
+        return []
+    try:
+        [query_vector] = await embeddings.embed([embeddings.QUERY_PREFIX + query])
+    except Exception:  # words alone still give an answer
+        logger.exception("Could not search by meaning, used words only")
+        return []
+    # shortcut: compares with every vector, fine for thousands of passages; use sqlite-vec for hundreds of thousands
+    vectors = np.frombuffer(b"".join(row[4] for row in rows), dtype=np.float32).reshape(len(rows), -1)
+    best = np.argsort(-(vectors @ query_vector))[:CANDIDATES]
+    return [
+        FoundPassage(document=name, page=page, section=section, text=text)
+        for name, page, section, text, _ in (rows[i] for i in best)
+    ]
+
+
+def merge(*rankings: list[FoundPassage]) -> list[FoundPassage]:
+    """Reciprocal rank fusion: passages that are high in several rankings come first."""
+    scores: defaultdict[tuple[str, str], float] = defaultdict(float)
+    found: dict[tuple[str, str], FoundPassage] = {}
+    for ranking in rankings:
+        # The terms repeat parts of the tariffs word for word: count and return such a passage once.
+        unique: dict[tuple[str, str], FoundPassage] = {}
+        for passage in ranking:
+            unique.setdefault((passage.section, passage.text), passage)
+        for rank, (key, passage) in enumerate(unique.items(), 1):
+            scores[key] += 1 / (60 + rank)
+            found.setdefault(key, passage)
+    return sorted(found.values(), key=lambda passage: -scores[passage.section, passage.text])
+
+
 async def search(names: Iterable[DocumentName], query: str, limit: int = 5) -> SearchResult:
     names = list(names)
-    pieces = {f" {word} "[i : i + 3] for word in words(query).split() for i in range(len(word))}
-    if not pieces:
+    if not words(query).strip():
         return SearchResult(sources={}, passages=[])
     async with connect() as db:
-        rows = await db.execute_fetchall(
-            f"""SELECT name, page, section, text FROM passages
-            WHERE passages MATCH ? AND name IN ({", ".join("?" * len(names))})
-            ORDER BY rank LIMIT ?""",
-            # More rows than needed: the terms repeat parts of the tariffs word for word.
-            (" OR ".join(f'"{piece}"' for piece in pieces), *names, limit * 4),
-        )
-        found: dict[str, FoundPassage] = {}
-        for name, page, section, text in rows:
-            found.setdefault(section + text, FoundPassage(document=name, page=page, section=section, text=text))
-        passages = list(found.values())[:limit]
+        rankings = [await search_words(db, names, query), await search_meaning(db, names, query)]
+        passages = merge(*rankings)[:limit]
         sources = {name: await source(db, name) for name in dict.fromkeys(passage.document for passage in passages)}
     return SearchResult(sources=sources, passages=passages)

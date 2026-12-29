@@ -1,6 +1,7 @@
 """Keep the version of each document that is in force today on disk."""
 
 import asyncio
+import logging
 from collections import defaultdict
 from collections.abc import Collection
 from datetime import datetime
@@ -16,8 +17,9 @@ from monobank_mcp.models import DocumentName, DocumentVersion
 # Separate from the API client, so the X-Token header never goes to the website.
 site = httpx2.AsyncClient(base_url="https://monobank.ua", timeout=60)
 
-
+logger = logging.getLogger(__name__)
 locks: defaultdict[DocumentName, asyncio.Lock] = defaultdict(asyncio.Lock)
+indexing: asyncio.Task[None] | None = None
 
 
 async def fetch(path: str) -> httpx2.Response:
@@ -62,3 +64,17 @@ async def update_all(required: Collection[DocumentName]) -> None:
     for name, result in zip(names, results):
         if name in required and isinstance(result, BaseException):
             raise result
+
+
+async def index() -> None:
+    try:
+        await database.add_missing_vectors()
+    except Exception:  # for example, no network to download the model; the next search tries again
+        logger.exception("Could not index documents by meaning, search uses words only")
+
+
+def start_indexing() -> None:
+    """Index new passages in the background: the first time takes minutes, longer than MCP clients wait."""
+    global indexing
+    if indexing is None or indexing.done():
+        indexing = asyncio.create_task(index())

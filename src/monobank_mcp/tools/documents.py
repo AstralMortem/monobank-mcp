@@ -34,6 +34,7 @@ async def search_documents(
     """
     names = [document] if document else get_args(DocumentName)
     await store.update_all(names)
+    store.start_indexing()
     return await database.search(names, query)
 
 

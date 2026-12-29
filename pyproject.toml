@@ -9,8 +9,10 @@ authors = [
 requires-python = ">=3.14"
 dependencies = [
     "aiosqlite>=0.22.1",
+    "fastembed>=0.10.0",
     "fastmcp>=4.2.11",
     "httpx2>=2.18.2",
+    "numpy>=2.6.0",
 ]
 
 [project.scripts]

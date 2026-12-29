@@ -4,7 +4,8 @@ WORKDIR /app
 COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
 RUN uv sync --locked --no-dev --no-editable --compile-bytecode
-ENV DATA_DIR=/data
+# The model downloader keeps temporary files in HF_HOME, and nobody has no home folder.
+ENV DATA_DIR=/data HF_HOME=/tmp/huggingface
 RUN install -d -o nobody /data
 USER nobody
 CMD ["/app/.venv/bin/monobank-mcp"]

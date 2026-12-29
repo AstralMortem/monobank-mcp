@@ -9,10 +9,12 @@ data_dir = tempfile.TemporaryDirectory()
 os.environ["DATA_DIR"] = data_dir.name
 
 import httpx2
+import numpy as np
 from fastmcp import Client
 
 from monobank_mcp import bank
-from monobank_mcp.documents import pdf, store
+from monobank_mcp.documents import database, embeddings, pdf, store
+from monobank_mcp.models import FoundPassage
 from monobank_mcp.server import mcp as mcp_server
 
 seen: list[httpx2.Request] = []
@@ -112,6 +114,17 @@ async def run_documents() -> None:
     async def extract(content: bytes):
         return pdf.parse(LAYOUT, XML)
 
+    embedded: list[str] = []
+    model_works = False
+
+    async def embed(texts):
+        """A model that knows one synonym: a kid is a child."""
+        if not model_works:
+            raise OSError("no network")
+        embedded.extend(texts)
+        return np.array([[1, 0] if "Дитяча" in text or "kid" in text else [0, 1] for text in texts], dtype=np.float32)
+
+    embeddings.embed = embed
     store.site = httpx2.AsyncClient(base_url="https://monobank.ua", transport=httpx2.MockTransport(website))
     pdf.extract = extract
     async with Client(mcp_server) as mcp:
@@ -134,6 +147,20 @@ async def run_documents() -> None:
         assert passage["page"] == 2 and passage["text"].endswith("| 50 грн\n| 100 грн")
         assert requests.count("/pdf/current.pdf") == 1, "an unchanged version must not be downloaded again"
 
+        # Everything above worked without the model. Now it answers a question that shares no words with the passage.
+        await store.indexing
+        assert not (await call("search_documents", document="rates", query="kid")).structured_content["passages"]
+        await store.indexing
+        model_works = True
+        await call("search_documents", document="rates", query="kid")
+        await store.indexing
+        assert len(embedded) == 5, "every passage once"
+        assert (await top("kid"))["section"] == "Дитяча картка"
+        await store.indexing
+        assert embedded[5:] == ["query: kid"], "passages must not be embedded again"
+        model_works = False
+        assert (await top("зняти готівку з білої картки"))["section"] == "Біла картка", "words must be enough"
+
         versions.insert(1, {"fileName": "newer.pdf", "dtFrom": "2026-02-01"})
         read = (await call("read_document", document="rates", first_page=2, page_count=5)).structured_content
         assert read["in_force_from"] == "2026-02-01" and read["url"].endswith("/pdf/newer.pdf")
@@ -144,6 +171,13 @@ async def run_documents() -> None:
         assert (await call("read_document", document="rates", first_page=6)).is_error
         for tool, args in [("read_document", {}), ("search_documents", {"query": "депозит"})]:
             assert (await call(tool, document="terms", **args)).is_error, "terms is not available here"
+
+
+def test_merge() -> None:
+    a, b, c = (FoundPassage(document="rates", page=1, section="", text=text) for text in "abc")
+    a_in_terms = a.model_copy(update={"document": "terms"})
+    assert database.merge([a, b, a_in_terms], [c, b]) == [b, a, c]
+    assert database.merge([a, b], []) == [a, b]
 
 
 async def run_auth() -> None:
@@ -191,5 +225,6 @@ def test_auth() -> None:
 if __name__ == "__main__":
     test_server()
     test_documents()
+    test_merge()
     test_auth()
     print("ok")

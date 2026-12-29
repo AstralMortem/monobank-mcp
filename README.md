@@ -72,8 +72,13 @@ Payment tools return 403 until you enable payments for the token at https://api.
   only when that version changed. If the bank's website is down, the tools return an error, not a possibly old copy.
 - **Stored on disk:** the text and search index are in the `documents` Docker volume, so they survive restarts.
   `docker compose down -v` deletes them, and the next search downloads them again.
-- **Short answers:** search returns the 5 best passages with their page and section, not whole pages, to save tokens. It
-  matches pieces of words, so Ukrainian endings do not matter, but it does not know synonyms.
+- **Short answers:** search returns the 5 best passages with their page and section, not whole pages, to save tokens.
+- **Two searches in one:** one matches pieces of words, so Ukrainian endings do not matter. The other compares meaning,
+  using vectors from [snowflake-arctic-embed-m-v2.0](https://huggingface.co/Snowflake/snowflake-arctic-embed-m-v2.0).
+  Reciprocal rank fusion merges the two lists. The model runs on your computer, so your questions are not sent anywhere.
+- **First start:** the first search downloads the model (about 300 MB) and indexes the documents in the background, which
+  takes 6 minutes or more. Until then, and whenever the model is unavailable, search matches words only. A new version
+  of a document only needs its changed passages indexed. The server needs about 1 GB of memory.
 - **Known limit:** the version list comes from an undocumented endpoint of the bank's website, so a site update can break
   these two tools.
 
@@ -95,10 +100,21 @@ Payment tools return 403 until you enable payments for the token at https://api.
 | `models.py` | Data models |
 | `bank.py` | Client for the monobank API |
 | `tools/` | The MCP tools: accounts, payments, documents |
-| `documents/` | Version check and download (`store.py`), PDF reading (`pdf.py`), SQLite storage and search (`database.py`) |
+| `documents/` | Version check and download (`store.py`), PDF reading (`pdf.py`), SQLite storage and search (`database.py`), text to vectors (`embeddings.py`) |
 
 ## Test
 
 ```sh
 uv run python tests/test_server.py
 ```
+
+`tests/search_quality.py` measures search on the bank's real documents with 40 questions, 22 of them in everyday words.
+On the versions in force on 29 December 2026 (2,316 passages):
+
+| Search | Answer in the top 5 | Answer in first place | MRR |
+|---|---|---|---|
+| Words only | 27 of 40 | 20 of 40 | 0.56 |
+| Meaning only | 29 of 40 | 24 of 40 | 0.66 |
+| Both (used) | 28 of 40 | 24 of 40 | 0.64 |
+
+The questions are few and were written by hand, so treat small differences as noise.
